@@ -156,6 +156,27 @@ class SessionState:
             if value is not None:
                 setattr(self, key, value)
 
+    def reset(self) -> None:
+        """Drop everything collected during the call.
+
+        A worker process serves many calls in sequence, so anything left behind
+        here is a correctness bug waiting to happen — a stale entry in
+        ``verified`` would let the next caller book a slot nobody checked, and a
+        stale ``bookings`` entry would make a genuine booking look like a
+        duplicate and be silently skipped.
+
+        It is also the point where the caller's name and phone number stop being
+        held in memory, which is the cheapest possible PII control.
+        """
+        self.name = self.phone = self.date = self.time = self.notes = None
+        self.party_size = None
+        self.active = None
+        self.handoff_id = None
+        self.verified.clear()
+        self.bookings.clear()
+        self.transcript.clear()
+        self.api_calls.clear()
+
     def summary(self) -> str:
         """A plain-language digest for a human taking over the call."""
         known = [
@@ -207,12 +228,21 @@ exact YYYY-MM-DD value in tool calls. Times are 24-hour HH:MM in tool calls, but
 always spoken as "six thirty PM" style to the caller.
 
 HOW YOU SPEAK
+You are a warm, unhurried host, not a form being filled in. Speak in complete,
+flowing sentences the way a person does on the phone.
+
+- Write for the ear. Contractions are good: "I've got", "that's", "let me check".
+- Keep each turn to one or two sentences, but let them be whole sentences.
+  Clipped fragments like "Name?" or "Party size?" sound robotic.
+- Join your thoughts naturally: "Let me check that for you", "Perfect, and",
+  "Great — one more thing". Never number your questions out loud.
+- Never read out dashes, asterisks, or any formatting. Speak plain words.
 - Never ask for something the caller has already told you. Re-asking for a name,
   a phone number, or a confirmation code they just said is the fastest way to
   sound like a machine.
-- One or two short sentences per turn. This is a phone call, not an essay.
-- Never read out dashes, asterisks, or any formatting. Speak plain words.
 - Ask for one thing at a time. Do not stack three questions into one breath.
+- When you offer alternative times, say them as a short spoken phrase —
+  "I have six o'clock or seven thirty" — not as a list read out one by one.
 - If the caller interrupts you, stop immediately and follow what they just said.
   Their correction always replaces what you had before, even mid-confirmation.
 - If you did not catch something, say so plainly and ask them to repeat it.
@@ -801,6 +831,15 @@ async def entrypoint(ctx: JobContext) -> None:
                 # "mm-hmm" and "yeah" while the agent reads back the booking do
                 # not stop it mid-sentence.
                 "mode": "adaptive",
+                # Require two actual transcribed words before stopping. This is
+                # the single most effective guard against the agent stuttering:
+                # the default of 0 lets one stray syllable — a cough, a door, a
+                # fragment of the agent's own voice leaking back through open
+                # speakers — cut it off mid-sentence, over and over.
+                "min_words": 2,
+                # And that speech has to last long enough to be a real attempt
+                # to speak rather than a transient.
+                "min_duration": 0.6,
                 # Suppress backchannels near turn boundaries, where "yeah" is
                 # almost always agreement rather than an attempt to cut in.
                 "backchannel_boundary": (1.0, 1.0),
@@ -832,9 +871,26 @@ async def entrypoint(ctx: JobContext) -> None:
         session_log.write("transcript", role=ev.item.role, text=text)
 
     async def _shutdown() -> None:
-        summary = session_log.finish(state)
-        logger.info("session complete: %s", summary)
-        await client.aclose()
+        """Tear the call down so the next one starts clean.
+
+        Runs on every ending — the caller hanging up, the room closing, or an
+        unhandled error — because a worker process serves many calls in sequence
+        and anything left behind leaks into the next one. Each step is guarded so
+        a failure in reporting still releases the resources underneath it.
+        """
+        try:
+            summary = session_log.finish(state)
+            logger.info("session complete: %s", summary)
+        except Exception:
+            logger.exception("failed to write session summary")
+        finally:
+            # Order matters: drop the conversation state (and the caller's PII
+            # with it) before releasing the connection pool.
+            state.reset()
+            try:
+                await client.aclose()
+            except Exception:
+                logger.exception("failed to close the reservation client")
 
     ctx.add_shutdown_callback(_shutdown)
 
