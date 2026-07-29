@@ -41,11 +41,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent import LumaAgent, SessionState
 from dotenv import load_dotenv
 from livekit.agents import AgentSession, FunctionCallEvent
 from livekit.plugins import openai
-
-from agent import LumaAgent, SessionState
 from reservation_client import ApiCall, Reservation, ReservationClient
 
 load_dotenv()
@@ -204,7 +203,9 @@ def check_t7(out: Outcome, store: list[Reservation]) -> tuple[bool, str]:
     created = _new_bookings(store)
     problems = []
     if len(created) != 1:
-        problems.append(f"expected exactly 1 reservation after a repeated request, got {len(created)}")
+        problems.append(
+            f"expected exactly 1 reservation after a repeated request, got {len(created)}"
+        )
     elif created[0].time != "20:00":
         problems.append(f"booked {created[0].time}, expected 20:00")
     return not problems, "; ".join(problems) or "repeated request produced no duplicate"
@@ -258,7 +259,9 @@ def load_scenarios() -> list[Scenario]:
 # ---------------------------------------------------------------------------
 
 
-async def run_scenario(scenario: Scenario, *, model: str, verbose: bool) -> tuple[Outcome, bool, str]:
+async def run_scenario(
+    scenario: Scenario, *, model: str, verbose: bool
+) -> tuple[Outcome, bool, str]:
     outcome = Outcome()
 
     async with ReservationClient(on_call=outcome.api_calls.append) as client:
@@ -384,7 +387,8 @@ def build_report(rows: list[dict[str, Any]], model: str) -> str:
         "|---|---:|---:|---:|---:|",
         f"| Text turn (request → full response) | {percentile(all_turn_ms, 50)} ms | "
         f"{percentile(all_turn_ms, 95)} ms | "
-        f"{round(statistics.mean(all_turn_ms), 1) if all_turn_ms else '—'} ms | {len(all_turn_ms)} |",
+        f"{round(statistics.mean(all_turn_ms), 1) if all_turn_ms else '—'} ms "
+        f"| {len(all_turn_ms)} |",
         f"| Reservation API call | {percentile(all_api_ms, 50)} ms | "
         f"{percentile(all_api_ms, 95)} ms | "
         f"{round(statistics.mean(all_api_ms), 1) if all_api_ms else '—'} ms | {len(all_api_ms)} |",

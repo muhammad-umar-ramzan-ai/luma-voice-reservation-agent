@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import httpx
 import pytest
-
 from reservation_client import (
     API_BASE_URL,
     AlreadyCancelled,

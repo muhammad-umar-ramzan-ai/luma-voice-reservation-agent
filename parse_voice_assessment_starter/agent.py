@@ -52,11 +52,10 @@ from livekit.agents import (
     metrics,
 )
 from livekit.plugins import openai
-
 from reservation_client import (
+    AlreadyCancelled,
     Alternative,
     ApiCall,
-    AlreadyCancelled,
     Availability,
     InvalidArgument,
     Reservation,
