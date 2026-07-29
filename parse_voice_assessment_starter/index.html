@@ -54,6 +54,14 @@
   .state{font-size:14px;color:var(--muted);height:20px;letter-spacing:.4px}
   .state b{color:var(--ink);font-weight:500}
 
+  .mic-meter{width:230px;opacity:.35;transition:opacity .3s}
+  .mic-meter.live{opacity:1}
+  .meter{height:5px;background:var(--panel-2);border-radius:3px;overflow:hidden}
+  .meter-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--agent));
+              border-radius:3px;transition:width .07s linear}
+  .meter-label{font-size:10.5px;color:var(--muted);text-align:center;margin-top:6px;letter-spacing:.5px}
+  .meter-label.warn{color:var(--live)}
+
   .controls{display:flex;gap:12px;justify-content:center;margin-top:26px}
   button{
     font:inherit;font-size:15px;padding:13px 26px;border-radius:10px;cursor:pointer;
@@ -108,6 +116,14 @@
         <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12Z"/></svg>
       </div>
       <div class="state" id="state">Not connected</div>
+
+      <!-- Live input level, read straight off the published track. If this does
+           not move while you speak, the browser is not capturing you and no
+           amount of server-side debugging will help. -->
+      <div class="mic-meter" id="meter-wrap">
+        <div class="meter"><div class="meter-fill" id="meter"></div></div>
+        <div class="meter-label" id="meter-label">mic idle</div>
+      </div>
     </div>
 
     <div class="controls">
@@ -203,7 +219,8 @@ async function connect(){
 
     room.on(LK.RoomEvent.Connected, async () => {
       setState("Connected — waiting for the host…");
-      await room.localParticipant.setMicrophoneEnabled(true);
+      const pub = await room.localParticipant.setMicrophoneEnabled(true);
+      startMeter(pub);
       btnMic.disabled = false; btnHangup.disabled = false;
       rttTimer = setInterval(async () => {
         const stats = await room.engine?.client?.rtt;
@@ -269,7 +286,75 @@ async function connect(){
 
 let turns = 0;
 
+// ---- microphone level meter -------------------------------------------------
+// Reads the level off the *published* MediaStreamTrack, so it reflects what is
+// actually being sent to LiveKit rather than what getUserMedia handed us.
+let audioCtx = null, meterRaf = null, peakSeen = 0;
+
+async function startMeter(publication){
+  const track = publication?.track?.mediaStreamTrack
+             || publication?.audioTrack?.mediaStreamTrack;
+  const wrap = $("meter-wrap"), label = $("meter-label"), fill = $("meter");
+
+  if(!track){
+    label.textContent = "no microphone track published";
+    label.classList.add("warn");
+    return;
+  }
+
+  const settings = track.getSettings ? track.getSettings() : {};
+  console.log("[luma] mic track", {
+    label: track.label, enabled: track.enabled, muted: track.muted,
+    readyState: track.readyState, deviceId: settings.deviceId,
+  });
+
+  wrap.classList.add("live");
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if(audioCtx.state === "suspended") await audioCtx.resume();
+
+  const source = audioCtx.createMediaStreamSource(new MediaStream([track]));
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+  const buf = new Uint8Array(analyser.fftSize);
+
+  const tick = () => {
+    analyser.getByteTimeDomainData(buf);
+    // RMS around the 128 midpoint of unsigned 8-bit PCM.
+    let sum = 0;
+    for(let i=0;i<buf.length;i++){ const d = (buf[i]-128)/128; sum += d*d; }
+    const rms = Math.sqrt(sum/buf.length);
+    const pct = Math.min(100, rms * 320);
+    fill.style.width = pct + "%";
+    peakSeen = Math.max(peakSeen, pct);
+
+    if(track.muted || !track.enabled){
+      label.textContent = "microphone muted"; label.classList.add("warn");
+    } else if(peakSeen < 2){
+      label.textContent = "mic live — no sound detected yet";
+      label.classList.add("warn");
+    } else {
+      label.textContent = "mic live — receiving audio";
+      label.classList.remove("warn");
+    }
+    meterRaf = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function stopMeter(){
+  if(meterRaf) cancelAnimationFrame(meterRaf);
+  meterRaf = null; peakSeen = 0;
+  if(audioCtx){ audioCtx.close().catch(()=>{}); audioCtx = null; }
+  $("meter-wrap").classList.remove("live");
+  $("meter").style.width = "0%";
+  $("meter-label").textContent = "mic idle";
+  $("meter-label").classList.remove("warn");
+}
+
 function teardown(msg){
+  stopMeter();
   if(rttTimer) clearInterval(rttTimer);
   rttTimer = null;
   setState(msg);
