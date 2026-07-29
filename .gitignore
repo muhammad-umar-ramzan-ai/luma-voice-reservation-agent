@@ -12,3 +12,8 @@ logs/
 .idea/
 *.mp4
 *.mov
+
+# Local run artifacts
+.api.log
+.api.err
+*.log
