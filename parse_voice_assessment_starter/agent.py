@@ -819,10 +819,17 @@ async def entrypoint(ctx: JobContext) -> None:
             # a silence-only endpointer cuts them off mid-number.
             "turn_detection": inference.TurnDetector(),
             "endpointing": {
-                "mode": "dynamic",
-                # Floor and ceiling around the detector's own judgement.
-                "min_delay": 0.4,
-                "max_delay": 3.0,
+                # Fixed, not dynamic. Dynamic endpointing adapts the delay from
+                # observed turn-taking, but with no end-of-turn signal arriving
+                # it settled on max_delay for every single turn -- measured EOU
+                # sat at exactly 3001 ms across whole calls, so three of every
+                # five seconds of reply latency was pure waiting.
+                "mode": "fixed",
+                "min_delay": 0.5,
+                # Ceiling for the case where the detector does answer and says
+                # the caller is not finished. Low enough that a silent failure
+                # costs 2s rather than 3.
+                "max_delay": 2.0,
             },
             "interruption": {
                 "enabled": True,

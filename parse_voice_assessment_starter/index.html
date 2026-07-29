@@ -174,18 +174,39 @@ function renderMetrics(){
 // Transcript rendering. Interim segments are replaced in place by their final
 // version, keyed on the stream id, so partial text does not pile up.
 const bubbles = new Map();
-function upsert(id, who, text, isFinal){
+const countedTurns = new Set();
+let lastBubble = null;   // most recently rendered bubble, for the dedupe guard
+
+function upsert(key, who, text, isFinal){
   if(logEl.querySelector(".empty")) logEl.innerHTML = "";
-  let el = bubbles.get(id);
+  let el = bubbles.get(key);
+
+  if(!el){
+    // Safety net for providers that omit lk.segment_id: if the previous bubble
+    // is the same speaker and the new text merely extends it, treat it as the
+    // same utterance rather than starting a new one.
+    const prev = lastBubble;
+    if(prev && prev.dataset.who === who){
+      const prevText = prev.querySelector(".txt").textContent;
+      if(prevText && (text.startsWith(prevText) || prevText.startsWith(text))){
+        el = prev;
+        bubbles.set(key, el);
+      }
+    }
+  }
+
   if(!el){
     el = document.createElement("div");
     el.className = "msg " + who;
+    el.dataset.who = who;
     el.innerHTML = `<span class="who">${who === "you" ? "You" : "Luma"}</span><span class="txt"></span>`;
     logEl.appendChild(el);
-    bubbles.set(id, el);
+    bubbles.set(key, el);
   }
+
   el.querySelector(".txt").textContent = text;
   el.classList.toggle("interim", !isFinal);
+  lastBubble = el;
   logEl.scrollTop = logEl.scrollHeight;
 }
 
@@ -247,14 +268,27 @@ async function connect(){
     room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
       const isAgent = info.identity !== room.localParticipant.identity;
       const who = isAgent ? "agent" : "you";
-      const id = reader.info.id;
+
+      // Interim and final updates for the SAME utterance arrive as separate
+      // text streams, each with its own stream id. Keying on the stream id
+      // therefore renders one bubble per update — which is why a single
+      // "Thanks. Bye." appeared three times. lk.segment_id is stable across
+      // every update of one utterance, so it is the correct identity.
+      const attrs = reader.info.attributes || {};
+      const key = attrs["lk.segment_id"] || reader.info.id;
+
       let text = "";
       for await (const chunk of reader){
         text += chunk;
-        upsert(id, who, text, false);
+        upsert(key, who, text, false);
       }
-      upsert(id, who, text, true);
-      if(!isAgent){ $("m-turns").textContent = ++turns; }
+      upsert(key, who, text, true);
+
+      // Count each caller utterance once, not once per update.
+      if(!isAgent && !countedTurns.has(key)){
+        countedTurns.add(key);
+        $("m-turns").textContent = ++turns;
+      }
     });
 
     room.on(LK.RoomEvent.Disconnected, () => teardown("Call ended"));
@@ -270,6 +304,7 @@ async function connect(){
 let turns = 0;
 
 function teardown(msg){
+  bubbles.clear(); countedTurns.clear(); lastBubble = null;
   if(rttTimer) clearInterval(rttTimer);
   rttTimer = null;
   setState(msg);
