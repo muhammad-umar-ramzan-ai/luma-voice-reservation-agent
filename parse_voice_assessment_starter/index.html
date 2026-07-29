@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Luma Bistro — Voice Agent</title>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<style>
+  :root{
+    --bg:#0d0b0f; --panel:#17141b; --panel-2:#1f1b26; --line:#2c2733;
+    --ink:#f2eee9; --muted:#9a92a6; --accent:#e0a458; --accent-dim:#8a6435;
+    --agent:#7dd3a0; --live:#e05858;
+    --font:"Segoe UI",system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%,#1d1622 0%,var(--bg) 60%);
+    color:var(--ink);font-family:var(--font);min-height:100vh;
+    display:flex;align-items:center;justify-content:center;padding:24px;
+  }
+  .app{width:100%;max-width:940px;display:grid;grid-template-columns:1fr 340px;gap:20px}
+  @media(max-width:820px){.app{grid-template-columns:1fr}}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:16px}
+
+  /* ---- main panel ---- */
+  .stage{padding:32px;display:flex;flex-direction:column;min-height:520px}
+  .brand{display:flex;align-items:baseline;gap:10px;margin-bottom:4px}
+  .brand h1{font-size:24px;font-weight:600;letter-spacing:.3px}
+  .brand .dot{color:var(--accent)}
+  .tag{color:var(--muted);font-size:13px;margin-bottom:28px}
+
+  .orb-wrap{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px}
+  .orb{
+    width:132px;height:132px;border-radius:50%;position:relative;
+    background:linear-gradient(160deg,var(--panel-2),#0f0d13);
+    border:1px solid var(--line);
+    display:flex;align-items:center;justify-content:center;
+    transition:box-shadow .3s,border-color .3s;
+  }
+  .orb svg{width:46px;height:46px;fill:var(--muted);transition:fill .3s}
+  .orb.listening{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-dim),0 0 44px -8px var(--accent)}
+  .orb.listening svg{fill:var(--accent)}
+  .orb.speaking{border-color:var(--agent);box-shadow:0 0 0 1px #3f7d5c,0 0 52px -6px var(--agent)}
+  .orb.speaking svg{fill:var(--agent)}
+  .orb.thinking{border-color:#6a5aa8;box-shadow:0 0 40px -10px #6a5aa8}
+  /* Ring pulses only while the agent actually speaks. */
+  .orb.speaking::after{
+    content:"";position:absolute;inset:-14px;border-radius:50%;
+    border:1px solid var(--agent);opacity:.45;animation:pulse 1.6s ease-out infinite;
+  }
+  @keyframes pulse{0%{transform:scale(.94);opacity:.5}100%{transform:scale(1.18);opacity:0}}
+
+  .state{font-size:14px;color:var(--muted);height:20px;letter-spacing:.4px}
+  .state b{color:var(--ink);font-weight:500}
+
+  .controls{display:flex;gap:12px;justify-content:center;margin-top:26px}
+  button{
+    font:inherit;font-size:15px;padding:13px 26px;border-radius:10px;cursor:pointer;
+    border:1px solid var(--line);background:var(--panel-2);color:var(--ink);
+    transition:background .15s,border-color .15s,opacity .15s;
+  }
+  button:hover:not(:disabled){background:#282232;border-color:#3a3346}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#231a0d;font-weight:600}
+  button.primary:hover:not(:disabled){background:#eab06a}
+  button.danger{background:transparent;border-color:#5c3030;color:#e59a9a}
+  button.danger:hover:not(:disabled){background:#2a1a1a}
+  button.muted{background:#3a2a2a;border-color:#5c3030}
+
+  /* ---- side panel ---- */
+  .side{display:flex;flex-direction:column;gap:20px;min-height:0}
+  .side .card{padding:18px}
+  h2{font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted);margin-bottom:12px;font-weight:600}
+
+  .metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .metric{background:var(--panel-2);border-radius:9px;padding:11px 12px}
+  .metric .v{font-size:19px;font-variant-numeric:tabular-nums;font-weight:600}
+  .metric .l{font-size:10.5px;color:var(--muted);margin-top:3px;letter-spacing:.3px}
+
+  .transcript{flex:1;display:flex;flex-direction:column;min-height:260px}
+  #log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:11px;padding-right:6px;max-height:340px}
+  #log::-webkit-scrollbar{width:5px}
+  #log::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
+  .msg{font-size:13.5px;line-height:1.5}
+  .msg .who{font-size:10px;letter-spacing:.8px;text-transform:uppercase;color:var(--muted);display:block;margin-bottom:3px}
+  .msg.you .who{color:var(--accent)}
+  .msg.agent .who{color:var(--agent)}
+  .msg .txt{background:var(--panel-2);padding:9px 12px;border-radius:9px;display:inline-block;max-width:100%}
+  .msg.interim .txt{opacity:.55;font-style:italic}
+  .empty{color:var(--muted);font-size:13px;font-style:italic}
+
+  .err{background:#2c1618;border:1px solid #5c3030;color:#f0b4b4;
+       padding:11px 14px;border-radius:9px;font-size:13px;margin-top:14px;display:none}
+  .hint{font-size:12px;color:var(--muted);margin-top:14px;text-align:center;line-height:1.6}
+  kbd{background:var(--panel-2);border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:11px}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <div class="card stage">
+    <div class="brand"><h1>Luma Bistro</h1><span class="dot">&bull;</span><span class="tag" style="margin:0">Reservations</span></div>
+    <p class="tag">Speak naturally. Interrupt any time &mdash; the agent will stop and listen.</p>
+
+    <div class="orb-wrap">
+      <div class="orb" id="orb">
+        <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12Z"/></svg>
+      </div>
+      <div class="state" id="state">Not connected</div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="connect">Start call</button>
+      <button id="mic" disabled>Mute</button>
+      <button class="danger" id="hangup" disabled>End call</button>
+    </div>
+
+    <div class="err" id="err"></div>
+    <p class="hint">Headphones recommended &mdash; speaker echo can trigger false interruptions.<br>
+      Try: <kbd>Table for four on Friday at 6</kbd></p>
+  </div>
+
+  <div class="side">
+    <div class="card">
+      <h2>Latency</h2>
+      <div class="metrics">
+        <div class="metric"><div class="v" id="m-reply">&mdash;</div><div class="l">REPLY (LAST)</div></div>
+        <div class="metric"><div class="v" id="m-p50">&mdash;</div><div class="l">REPLY p50</div></div>
+        <div class="metric"><div class="v" id="m-turns">0</div><div class="l">TURNS</div></div>
+        <div class="metric"><div class="v" id="m-rtt">&mdash;</div><div class="l">NET RTT</div></div>
+      </div>
+    </div>
+
+    <div class="card transcript">
+      <h2>Transcript</h2>
+      <div id="log"><div class="empty">Nothing yet.</div></div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const LK = window.LivekitClient;
+const $ = id => document.getElementById(id);
+const orb=$("orb"), stateEl=$("state"), logEl=$("log"), errEl=$("err");
+const btnConnect=$("connect"), btnMic=$("mic"), btnHangup=$("hangup");
+
+let room = null;
+let muted = false;
+let replyTimes = [];       // end-of-user-speech -> first agent audio, ms
+let awaitingReplySince = null;
+let rttTimer = null;
+
+function setState(text, cls){
+  stateEl.innerHTML = text;
+  orb.className = "orb" + (cls ? " " + cls : "");
+}
+function showError(msg){ errEl.textContent = msg; errEl.style.display = "block"; }
+function clearError(){ errEl.style.display = "none"; }
+
+function median(xs){
+  if(!xs.length) return null;
+  const s=[...xs].sort((a,b)=>a-b);
+  return s[Math.floor(s.length/2)];
+}
+function renderMetrics(){
+  const last = replyTimes.at(-1);
+  $("m-reply").textContent = last ? Math.round(last)+" ms" : "—";
+  const p = median(replyTimes);
+  $("m-p50").textContent = p ? Math.round(p)+" ms" : "—";
+}
+
+// Transcript rendering. Interim segments are replaced in place by their final
+// version, keyed on the stream id, so partial text does not pile up.
+const bubbles = new Map();
+function upsert(id, who, text, isFinal){
+  if(logEl.querySelector(".empty")) logEl.innerHTML = "";
+  let el = bubbles.get(id);
+  if(!el){
+    el = document.createElement("div");
+    el.className = "msg " + who;
+    el.innerHTML = `<span class="who">${who === "you" ? "You" : "Luma"}</span><span class="txt"></span>`;
+    logEl.appendChild(el);
+    bubbles.set(id, el);
+  }
+  el.querySelector(".txt").textContent = text;
+  el.classList.toggle("interim", !isFinal);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+async function connect(){
+  clearError();
+  btnConnect.disabled = true;
+  setState("Connecting…");
+
+  try{
+    const res = await fetch("/token");
+    if(!res.ok) throw new Error("Token request failed: " + res.status);
+    const { url, token } = await res.json();
+
+    room = new LK.Room({ adaptiveStream:true, dynacast:true });
+
+    room.on(LK.RoomEvent.Connected, async () => {
+      setState("Connected — waiting for the host…");
+      await room.localParticipant.setMicrophoneEnabled(true);
+      btnMic.disabled = false; btnHangup.disabled = false;
+      rttTimer = setInterval(async () => {
+        const stats = await room.engine?.client?.rtt;
+        if(typeof stats === "number") $("m-rtt").textContent = Math.round(stats)+" ms";
+      }, 2000);
+    });
+
+    room.on(LK.RoomEvent.TrackSubscribed, (track) => {
+      if(track.kind === LK.Track.Kind.Audio){
+        // Attaching creates the <audio> element the browser plays through.
+        const el = track.attach();
+        el.autoplay = true;
+        document.body.appendChild(el);
+      }
+    });
+
+    // The agent publishes its lifecycle as a participant attribute. This is the
+    // signal that tells us when it started speaking, which closes the latency loop.
+    room.on(LK.RoomEvent.ParticipantAttributesChanged, (changed, participant) => {
+      const s = changed["lk.agent.state"];
+      if(!s) return;
+      if(s === "listening"){ setState("<b>Listening</b>", "listening"); }
+      else if(s === "thinking"){ setState("<b>Thinking</b>…", "thinking"); }
+      else if(s === "speaking"){
+        setState("<b>Speaking</b>", "speaking");
+        if(awaitingReplySince){
+          replyTimes.push(performance.now() - awaitingReplySince);
+          awaitingReplySince = null;
+          renderMetrics();
+        }
+      } else { setState(s, ""); }
+    });
+
+    // Start the latency clock the moment the caller stops speaking.
+    room.on(LK.RoomEvent.ActiveSpeakersChanged, (speakers) => {
+      const meSpeaking = speakers.some(p => p.identity === room.localParticipant.identity);
+      if(meSpeaking){ awaitingReplySince = null; }
+      else if(awaitingReplySince === null){ awaitingReplySince = performance.now(); }
+    });
+
+    room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
+      const isAgent = info.identity !== room.localParticipant.identity;
+      const who = isAgent ? "agent" : "you";
+      const id = reader.info.id;
+      let text = "";
+      for await (const chunk of reader){
+        text += chunk;
+        upsert(id, who, text, false);
+      }
+      upsert(id, who, text, true);
+      if(!isAgent){ $("m-turns").textContent = ++turns; }
+    });
+
+    room.on(LK.RoomEvent.Disconnected, () => teardown("Call ended"));
+
+    await room.connect(url, token);
+  } catch(e){
+    showError(e.message || String(e));
+    setState("Not connected");
+    btnConnect.disabled = false;
+  }
+}
+
+let turns = 0;
+
+function teardown(msg){
+  if(rttTimer) clearInterval(rttTimer);
+  rttTimer = null;
+  setState(msg);
+  btnConnect.disabled = false; btnMic.disabled = true; btnHangup.disabled = true;
+  btnMic.textContent = "Mute"; btnMic.classList.remove("muted"); muted = false;
+  room = null;
+}
+
+btnConnect.onclick = connect;
+
+btnMic.onclick = async () => {
+  if(!room) return;
+  muted = !muted;
+  await room.localParticipant.setMicrophoneEnabled(!muted);
+  btnMic.textContent = muted ? "Unmute" : "Mute";
+  btnMic.classList.toggle("muted", muted);
+};
+
+btnHangup.onclick = async () => {
+  if(room) await room.disconnect();
+  teardown("Call ended");
+};
+</script>
+</body>
+</html>

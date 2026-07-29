@@ -17,3 +17,7 @@ logs/
 .api.log
 .api.err
 *.log
+.web.log
+.web.err
+.agent.log
+.agent.err
