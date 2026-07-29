@@ -1,0 +1,14 @@
+# Voice agent dependencies.
+#
+# Kept separate from requirements.txt so the mock API's Docker image (which only
+# needs FastAPI) is not bloated with the agent runtime.
+#
+#   pip install -r requirements-agent.txt
+
+livekit-agents[openai]~=1.6.7
+python-dotenv~=1.0
+httpx~=0.28
+
+# Test/eval harness
+pytest~=8.3
+pytest-asyncio~=0.25
