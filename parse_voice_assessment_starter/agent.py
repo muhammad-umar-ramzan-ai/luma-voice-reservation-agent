@@ -751,47 +751,6 @@ class SessionLog:
 
 
 # ---------------------------------------------------------------------------
-# Noise cancellation
-# ---------------------------------------------------------------------------
-
-# auto | bvc | bvc_telephony | nc | off
-NOISE_CANCELLATION = os.getenv("LUMA_NOISE_CANCELLATION", "auto").lower()
-
-
-def build_noise_filter(*, is_phone_call: bool):
-    """Pick a Krisp model for the transport the caller arrived on.
-
-    The two models solve different problems and the wrong one is worse than none:
-
-    * **NC** removes non-speech noise only — keyboards, traffic, fans.
-    * **BVC** additionally removes *other human voices*, keeping one speaker.
-
-    BVC is the better model on a phone line, where background chatter is common
-    and competing speech is what causes false barge-in. On a laptop in a quiet
-    room it is the riskier choice: it has to decide which voice is the caller,
-    and when the agent's own output is echoing back through open speakers it can
-    lock onto the wrong one and suppress the actual human. That failure is
-    silent — audio still streams, STT just returns nothing.
-
-    So the browser path defaults to plain NC and the SIP path to BVCTelephony,
-    which is BVC tuned for 8 kHz narrowband audio.
-    """
-    choice = NOISE_CANCELLATION
-    if choice == "auto":
-        choice = "bvc_telephony" if is_phone_call else "nc"
-
-    if choice == "off":
-        return None
-    if choice == "bvc":
-        return noise_cancellation.BVC()
-    if choice == "bvc_telephony":
-        return noise_cancellation.BVCTelephony()
-    if choice == "nc":
-        return noise_cancellation.NC()
-    raise ValueError(f"LUMA_NOISE_CANCELLATION={NOISE_CANCELLATION!r} is not a known model")
-
-
-# ---------------------------------------------------------------------------
 # Worker entrypoint
 # ---------------------------------------------------------------------------
 
@@ -879,24 +838,21 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_shutdown)
 
+    # Background *voice* cancellation, not just noise. The failure mode on a
+    # restaurant line is a second person or a TV talking behind the caller:
+    # competing speech is what triggers false barge-in. BVCTelephony is the same
+    # model tuned for the 8 kHz narrowband audio a SIP call delivers, so the
+    # phone path and the browser path get different weights.
     is_phone_call = any(p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
                         for p in ctx.room.remote_participants.values())
-    noise_filter = build_noise_filter(is_phone_call=is_phone_call)
+    noise_filter = noise_cancellation.BVCTelephony() if is_phone_call else noise_cancellation.BVC()
 
     session_log.write(
         "session_start", room=ctx.room.name,
         stt=STT_MODEL, llm=LLM_MODEL, tts=TTS_MODEL,
         transport="sip" if is_phone_call else "webrtc",
-        noise_cancellation=type(noise_filter).__name__ if noise_filter else "off",
+        noise_cancellation=type(noise_filter).__name__,
     )
-
-    # Log what the caller actually said, so a silent-audio problem is visible in
-    # the log rather than only as an agent that never replies.
-    @session.on("user_input_transcribed")
-    def _on_user_text(ev) -> None:
-        if ev.is_final:
-            logger.info("heard: %r", ev.transcript)
-
     await session.start(
         agent=LumaAgent(),
         room=ctx.room,
