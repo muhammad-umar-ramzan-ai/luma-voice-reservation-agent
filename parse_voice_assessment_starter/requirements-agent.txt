@@ -4,8 +4,11 @@
 # needs FastAPI) is not bloated with the agent runtime.
 #
 #   pip install -r requirements-agent.txt
+#
+# No provider plugins are needed: STT, LLM, TTS, VAD and end-of-turn detection
+# are all served through LiveKit Inference using the LiveKit credentials.
 
-livekit-agents[openai]~=1.6.7
+livekit-agents~=1.6.7
 python-dotenv~=1.0
 httpx~=0.28
 

@@ -7,14 +7,25 @@ Run the mock API first, then:
 
 Architecture
 ------------
-OpenAI ``gpt-realtime`` (speech-to-speech) over LiveKit WebRTC. Audio goes from
-the browser to the model and back in a single round trip, which is what keeps
-end-of-utterance to first audio in the few-hundred-millisecond range and lets the
-model hear a mid-sentence correction as speech rather than as re-transcribed text.
+A streaming STT -> LLM -> TTS pipeline over LiveKit WebRTC, with every model
+served through **LiveKit Inference**. That means the whole stack — speech
+recognition, reasoning, speech synthesis, voice activity detection, and
+end-of-turn detection — runs on LiveKit credentials alone, with no per-provider
+API keys and nothing to download locally.
 
-The tradeoff is that there is no separate transcript to inspect before the model
-acts on it, so correctness is enforced in the **tool layer** instead of the text
-layer. Three rails do that work:
+Cascading rather than speech-to-speech is a deliberate choice. It costs roughly
+200-300 ms of extra latency, and buys three things this assessment cares about:
+
+* **A transcript checkpoint.** Every caller utterance exists as text before the
+  model acts on it, so it can be logged, evaluated, and asserted against.
+* **Per-stage latency.** STT, LLM, and TTS each report their own timing, so a
+  regression can be attributed instead of guessed at.
+* **Provider independence.** Swapping the STT or TTS model is a one-line change,
+  and LiveKit Inference can fail over between providers server-side.
+
+Correctness is still enforced in the **tool layer** rather than the prompt, because
+a transcript checkpoint tells you what the caller said, not what the model will do
+with it. Three rails do that work:
 
 * **Availability rail** — ``create_reservation`` and ``modify_reservation`` refuse
   to write unless ``check_availability`` verified that exact slot during this
@@ -38,6 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -49,9 +61,11 @@ from livekit.agents import (
     ToolError,
     cli,
     function_tool,
+    inference,
     metrics,
+    room_io,
 )
-from livekit.plugins import openai
+from livekit.plugins import noise_cancellation
 from reservation_client import (
     AlreadyCancelled,
     Alternative,
@@ -81,7 +95,21 @@ logger = logging.getLogger("luma.agent")
 
 HERE = Path(__file__).resolve().parent
 LOG_DIR = Path(os.getenv("LUMA_LOG_DIR", HERE / "logs"))
-VOICE = os.getenv("LUMA_VOICE", "marin")
+
+# Every model is served through LiveKit Inference, so LIVEKIT_API_KEY and
+# LIVEKIT_API_SECRET are the only credentials required.
+#
+#   STT — nova-3 is Deepgram's streaming model: interim results arrive while the
+#         caller is still speaking, which is what makes barge-in feel immediate.
+#   LLM — gpt-4.1-mini is the reliability choice here. Tool calling is the thing
+#         that must not drift, and a larger model buys accuracy we do not need
+#         while costing latency we do.
+#   TTS — sonic-3 streams audio from the first phoneme rather than synthesising a
+#         whole sentence, which dominates time-to-first-audio.
+STT_MODEL = os.getenv("LUMA_STT_MODEL", "deepgram/nova-3")
+LLM_MODEL = os.getenv("LUMA_LLM_MODEL", "openai/gpt-4.1-mini")
+TTS_MODEL = os.getenv("LUMA_TTS_MODEL", "cartesia/sonic-3")
+TTS_VOICE = os.getenv("LUMA_TTS_VOICE", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +207,9 @@ exact YYYY-MM-DD value in tool calls. Times are 24-hour HH:MM in tool calls, but
 always spoken as "six thirty PM" style to the caller.
 
 HOW YOU SPEAK
+- Never ask for something the caller has already told you. Re-asking for a name,
+  a phone number, or a confirmation code they just said is the fastest way to
+  sound like a machine.
 - One or two short sentences per turn. This is a phone call, not an essay.
 - Never read out dashes, asterisks, or any formatting. Speak plain words.
 - Ask for one thing at a time. Do not stack three questions into one breath.
@@ -197,12 +228,22 @@ BOOKING A TABLE
 5. Only after that explicit yes, call create_reservation.
 6. Give them the confirmation code once it succeeds.
 
+WHAT COUNTS AS CONFIRMATION
+Only a clear agreement counts: "yes", "confirm", "that's right", "go ahead",
+"sounds good". If the caller answers a different question instead — for example
+you ask "shall I book it?" and they say "no notes" or give you their name — that
+is NOT agreement. Take the new information, then ask again for a yes.
+Once they do agree, act immediately. Do not confirm the same thing twice.
+
 CHANGING OR CANCELLING
-1. Call find_reservation with the phone number or confirmation code.
+1. Call find_reservation straight away, using whatever the caller already gave
+   you. If they said a confirmation code like LUMA-4821, use that code — do not
+   ask for a phone number you do not need. Only ask if you have neither.
 2. Say what you found so the caller can confirm it is the right booking.
 3. For a time or size change, call check_availability for the new slot first.
-4. Confirm the specific change out loud, wait for a yes, then call
-   modify_reservation or cancel_reservation.
+4. State the specific change once and wait for a yes, then call
+   modify_reservation or cancel_reservation immediately. Do not ask a second
+   confirming question after they have already agreed.
 
 WHEN THINGS GO WRONG
 - If a tool reports a temporary failure, tell the caller you are checking again,
@@ -420,6 +461,12 @@ class LumaAgent(Agent):
     ) -> str:
         """Look up an existing reservation before changing or cancelling it.
 
+        Call this immediately with whatever the caller has already given you.
+        A confirmation code alone is enough — if they said something like
+        "LUMA-4821", pass it as confirmation_code and do NOT ask for their phone
+        number as well. Only ask the caller for something if you have neither a
+        code nor a phone number.
+
         Args:
             phone: Caller's phone number, if that is how they identified themselves.
             confirmation_code: Confirmation code such as LUMA-4821.
@@ -603,6 +650,9 @@ class SessionLog:
         self.path = log_dir / f"session-{session_id}.jsonl"
         self.response_latencies_ms: list[float] = []
         self.api_latencies_ms: list[float] = []
+        self.stage_ms: dict[str, list[float]] = {
+            "eou": [], "transcription": [], "llm_ttft": [], "tts_ttfb": []
+        }
         self.started = time.perf_counter()
 
     def write(self, event: str, **fields: object) -> None:
@@ -625,16 +675,52 @@ class SessionLog:
         )
 
     def record_metrics(self, collected: MetricsCollectedEvent) -> None:
+        """Capture per-stage timings and assemble the number callers actually feel.
+
+        A cascading pipeline reports each stage separately, so end-of-speech to
+        first audio is not measured directly — it is the sum of three delays:
+
+            end_of_utterance_delay   silence -> "the caller is done" decision
+          + llm ttft                 prompt -> first token
+          + tts ttfb                 first token -> first audio byte
+
+        Each stage is kept on its own as well, so a regression can be attributed
+        to a specific model rather than guessed at.
+        """
         payload = collected.metrics
-        # Realtime reports time-to-first-token; that is the audible response delay.
-        ttft = getattr(payload, "ttft", None)
-        if isinstance(ttft, (int, float)) and ttft > 0:
-            self.response_latencies_ms.append(ttft * 1000)
-        self.write(
-            "model_metrics",
-            metric_type=getattr(payload, "type", None),
-            ttft_ms=round(ttft * 1000, 1) if isinstance(ttft, (int, float)) and ttft > 0 else None,
+        kind = getattr(payload, "type", None)
+
+        if kind == "eou_metrics":
+            self.stage_ms["eou"].append(payload.end_of_utterance_delay * 1000)
+            self.stage_ms["transcription"].append(payload.transcription_delay * 1000)
+        elif kind == "llm_metrics" and not payload.cancelled:
+            self.stage_ms["llm_ttft"].append(payload.ttft * 1000)
+        elif kind == "tts_metrics" and not payload.cancelled:
+            self.stage_ms["tts_ttfb"].append(payload.ttfb * 1000)
+            # A TTS first byte closes the loop opened by the caller's last word.
+            self.response_latencies_ms.append(self._assemble_response_latency())
+
+        self.write("model_metrics", metric_type=kind, **self._metric_fields(payload))
+
+    def _assemble_response_latency(self) -> float:
+        """Sum the most recent value of each stage into one felt latency."""
+        return sum(
+            self.stage_ms[stage][-1] if self.stage_ms[stage] else 0.0
+            for stage in ("eou", "llm_ttft", "tts_ttfb")
         )
+
+    @staticmethod
+    def _metric_fields(payload: object) -> dict[str, object]:
+        keep = ("ttft", "ttfb", "duration", "end_of_utterance_delay",
+                "transcription_delay", "audio_duration", "total_tokens")
+        fields: dict[str, object] = {}
+        for name in keep:
+            value = getattr(payload, name, None)
+            if isinstance(value, (int, float)) and value:
+                fields[f"{name}_ms" if value < 100 else name] = round(
+                    value * 1000 if value < 100 else value, 1
+                )
+        return fields
 
     @staticmethod
     def percentile(values: list[float], pct: float) -> float | None:
@@ -645,16 +731,21 @@ class SessionLog:
         return round(ordered[index], 1)
 
     def finish(self, state: SessionState) -> dict[str, object]:
-        summary = {
+        summary: dict[str, object] = {
             "reservations_created": [r.confirmation_code for r in state.bookings.values()],
             "handoff_id": state.handoff_id,
             "api_calls": len(state.api_calls),
             "api_retries": sum(1 for c in state.api_calls if c.retried),
+            "turns": len(state.transcript),
+            # End of speech -> first audio, the number the caller feels.
             "response_ms_p50": self.percentile(self.response_latencies_ms, 50),
             "response_ms_p95": self.percentile(self.response_latencies_ms, 95),
             "api_ms_p50": self.percentile(self.api_latencies_ms, 50),
             "api_ms_p95": self.percentile(self.api_latencies_ms, 95),
         }
+        # Per-stage medians make a regression attributable to one model.
+        for stage, values in self.stage_ms.items():
+            summary[f"{stage}_ms_p50"] = self.percentile(values, 50)
         self.write("session_summary", **summary)
         return summary
 
@@ -684,35 +775,44 @@ async def entrypoint(ctx: JobContext) -> None:
 
     session: AgentSession[SessionState] = AgentSession(
         userdata=state,
-        llm=openai.realtime.RealtimeModel(
-            model="gpt-realtime",
-            voice=VOICE,
-            # The plugin defaults are already what we want and are set here
-            # explicitly because they are the barge-in behaviour:
-            #   semantic_vad     - endpoints on meaning, not just silence, so the
-            #                      agent does not cut in during a pause mid-sentence
-            #   interrupt_response - the model stops generating the moment the
-            #                      caller speaks, and LiveKit truncates the spoken
-            #                      message in context so the model knows how much
-            #                      the caller actually heard
-            turn_detection={
-                "type": "semantic_vad",
-                "eagerness": "medium",
-                "create_response": True,
-                "interrupt_response": True,
-            },
-            # Not used for reasoning — this gives us a caller transcript to log
-            # and to evaluate against, which speech-to-speech otherwise hides.
-            input_audio_transcription={"model": "gpt-4o-mini-transcribe"},
-        ),
+        # Every model is served by LiveKit Inference — no per-provider keys.
+        stt=inference.STT(model=STT_MODEL, language="en"),
+        llm=inference.LLM(model=LLM_MODEL),
+        tts=inference.TTS(model=TTS_MODEL, voice=TTS_VOICE),
+        # Silero is still LiveKit's only VAD model; it does the cheap
+        # speech/no-speech gate that the turn detector reasons on top of.
+        vad=inference.VAD(),
         turn_handling={
+            # The turn detector predicts end-of-turn from the *meaning* of what
+            # was said as well as its acoustics, not silence alone. A caller
+            # reciting "three one zero... five five five..." pauses constantly;
+            # a silence-only endpointer cuts them off mid-number.
+            "turn_detection": inference.TurnDetector(),
+            "endpointing": {
+                "mode": "dynamic",
+                # Floor and ceiling around the detector's own judgement.
+                "min_delay": 0.4,
+                "max_delay": 3.0,
+            },
             "interruption": {
                 "enabled": True,
-                # Background noise should not silence the agent mid-sentence;
-                # if nothing follows the noise, it picks up where it left off.
+                # Adaptive is the ML detector rather than a raw VAD threshold.
+                # It separates a real interruption from backchannel noise, so
+                # "mm-hmm" and "yeah" while the agent reads back the booking do
+                # not stop it mid-sentence.
+                "mode": "adaptive",
+                # Suppress backchannels near turn boundaries, where "yeah" is
+                # almost always agreement rather than an attempt to cut in.
+                "backchannel_boundary": (1.0, 1.0),
+                # If a stop turns out to be a cough, resume rather than sitting
+                # in silence waiting for the caller to start over.
                 "resume_false_interruption": True,
                 "false_interruption_timeout": 1.0,
-            }
+            },
+            # Start generating on the partial transcript while endpointing is
+            # still settling. This is the single largest latency win in a
+            # cascade; the draft is discarded if the caller keeps talking.
+            "preemptive_generation": {"enabled": True},
         },
         # Booking is a two-step read-then-write; allow the chain to complete.
         max_tool_steps=5,
@@ -738,8 +838,28 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.add_shutdown_callback(_shutdown)
 
-    session_log.write("session_start", room=ctx.room.name, voice=VOICE, model="gpt-realtime")
-    await session.start(agent=LumaAgent(), room=ctx.room)
+    # Background *voice* cancellation, not just noise. The failure mode on a
+    # restaurant line is a second person or a TV talking behind the caller:
+    # competing speech is what triggers false barge-in. BVCTelephony is the same
+    # model tuned for the 8 kHz narrowband audio a SIP call delivers, so the
+    # phone path and the browser path get different weights.
+    is_phone_call = any(p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+                        for p in ctx.room.remote_participants.values())
+    noise_filter = noise_cancellation.BVCTelephony() if is_phone_call else noise_cancellation.BVC()
+
+    session_log.write(
+        "session_start", room=ctx.room.name,
+        stt=STT_MODEL, llm=LLM_MODEL, tts=TTS_MODEL,
+        transport="sip" if is_phone_call else "webrtc",
+        noise_cancellation=type(noise_filter).__name__,
+    )
+    await session.start(
+        agent=LumaAgent(),
+        room=ctx.room,
+        room_options=room_io.RoomOptions(
+            audio_input=room_io.AudioInputOptions(noise_cancellation=noise_filter),
+        ),
+    )
 
 
 if __name__ == "__main__":

@@ -41,10 +41,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent import LumaAgent, SessionState
+from agent import LLM_MODEL, LumaAgent, SessionState
 from dotenv import load_dotenv
-from livekit.agents import AgentSession, FunctionCallEvent
-from livekit.plugins import openai
+from livekit.agents import AgentSession, FunctionCallEvent, inference
 from reservation_client import ApiCall, Reservation, ReservationClient
 
 load_dotenv()
@@ -268,14 +267,13 @@ async def run_scenario(
         await client.reset()
 
         state = SessionState(client=client)
+        # Text in, text out: no STT or TTS in the path. The LLM and its tools are
+        # exactly the ones the voice agent uses, so tool-calling and reservation
+        # correctness are identical — only the audio stages are skipped, which
+        # keeps the suite fast, cheap, and deterministic enough to run in CI.
         session: AgentSession[SessionState] = AgentSession(
             userdata=state,
-            llm=openai.realtime.RealtimeModel(
-                model=model,
-                # Text-only keeps the suite fast and cheap; tool-calling and
-                # reservation correctness are identical to the audio path.
-                modalities=["text"],
-            ),
+            llm=inference.LLM(model=model),
             max_tool_steps=5,
         )
         await session.start(LumaAgent())
@@ -408,14 +406,15 @@ def build_report(rows: list[dict[str, Any]], model: str) -> str:
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Run the standard test scenarios.")
-    parser.add_argument("--model", default="gpt-realtime")
+    parser.add_argument("--model", default=LLM_MODEL, help="LiveKit Inference LLM id")
     parser.add_argument("--only", nargs="*", help="Scenario ids to run, e.g. T1 T4")
     parser.add_argument("--out", type=Path, help="Write the markdown report here")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each turn")
     args = parser.parse_args()
 
-    if not os.getenv("OPENAI_API_KEY"):
-        print("OPENAI_API_KEY is not set — the scenarios need it to drive the model.")
+    missing = [k for k in ("LIVEKIT_API_KEY", "LIVEKIT_API_SECRET") if not os.getenv(k)]
+    if missing:
+        print(f"Missing {', '.join(missing)} — LiveKit Inference serves the model.")
         return 2
 
     async with ReservationClient() as probe:
