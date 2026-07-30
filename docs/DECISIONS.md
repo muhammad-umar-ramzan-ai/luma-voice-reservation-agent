@@ -149,7 +149,33 @@ line between import groups). Restored, and ruff now excludes that directory.
 
 ---
 
-## 10. Mock API pinned to one Cloud Run instance
+## 10. Free tier, deliberately
+
+Everything runs on LiveKit's **Build** plan — $0/month. Not just thrift: routing all
+five model roles through LiveKit Inference means one credential and no per-provider
+billing relationship, so a reviewer with a free account can reproduce the entire
+system. That reproducibility was worth more here than the headroom a paid plan buys.
+
+The ceiling is real and documented rather than hidden: ~50 minutes of inference
+credit ($2.50), 5 concurrent sessions, 100 minutes of Krisp voice isolation, 50
+inbound telephony minutes.
+
+**One free-tier limit is visible in the product and should not be mistaken for a
+design flaw:** Build has no cold-start prevention, so the first call after an idle
+period waits a few seconds on a cold worker before the agent greets. That was
+observed during testing and initially looked like pipeline latency. It is a plan
+setting, and it disappears on Ship.
+
+Upgrading does **not** make the models faster — per-minute rates are identical on
+Build and Ship. What it buys is warm workers (Ship), region pinning (Scale — this
+project's worker sits in *India West*, which is a real round-trip cost for callers
+elsewhere), ~20% inference discounts (Scale), and concurrency headroom. Useful
+framing for the walkthrough: the remaining latency headroom is mostly
+*infrastructure placement*, not pipeline design.
+
+---
+
+## 11. Mock API pinned to one Cloud Run instance
 
 Not a cost decision. `app.py` holds `capacity` and `reservations` in process
 memory, so scale-to-zero discards every booking and two instances serve divergent

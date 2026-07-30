@@ -331,6 +331,11 @@ API latency against the local mock is p50 ~5 ms, p95 ~320 ms.
 - **No authentication anywhere**, because the mock API has none — including
   `/admin/reset`.
 - **Latency figures above predate the endpointing fix** and need re-measuring.
+- **Free-tier limits apply.** Running on LiveKit's Build plan means ~50 minutes of
+  inference credit, 5 concurrent sessions, 100 minutes of Krisp voice isolation,
+  and **no cold-start prevention** — so the first call after an idle period waits a
+  few seconds on a cold worker before greeting. See "Running on the free tier"
+  above for what a paid plan changes and what it doesn't.
 
 ---
 
@@ -402,6 +407,58 @@ For comparison, `gpt-realtime` is $0.0676/min for the model alone, so the same c
 lands near **$0.39** — the cascade is both cheaper and more debuggable here.
 
 Prices move; re-check against current rate cards before quoting these to anyone.
+
+---
+
+## Running on the free tier
+
+This build runs entirely on LiveKit's **Build** plan — $0/month, no card. That is a
+deliberate choice for an assessment: routing every model through LiveKit Inference
+means one credential and no per-provider billing relationship, so the whole system
+is reproducible by a reviewer who has nothing but a free LiveKit account.
+
+It also sets a ceiling that is worth being explicit about, because some of what you
+would see in production is a plan limit rather than a design limit.
+
+**What the free tier gives us:**
+
+| | Build (free) |
+|---|---|
+| Agent session minutes | 1,000 |
+| LiveKit Inference credits | $2.50 (~50 min of conversation) |
+| Concurrent agent sessions | 5 |
+| Krisp voice isolation (BVC) | 100 minutes |
+| Telephony | 1 number, 50 inbound minutes |
+| WebRTC participant minutes | 5,000 |
+
+The binding constraint is **~50 minutes of inference credit**. Enough to develop
+against, run the scenario suite repeatedly, and record a demo — not enough for
+sustained use.
+
+**What a paid plan would actually change.** Being specific matters here, because
+"pay more, get faster" is not quite true — the models themselves cost the same:
+
+- **Cold-start prevention** (Ship, $50/mo) — the single most visible improvement.
+  On Build there is none, which is exactly why the first call after an idle period
+  takes a few seconds before the agent greets you. That delay is a cold worker, not
+  the pipeline, and it disappears on Ship. Worth knowing before reading anything
+  into a slow first turn.
+- **Region pinning** (Scale, $500/mo) — this project's worker registers in
+  *India West*. Every media packet from a caller elsewhere crosses that distance.
+  Pinning agents to regions near callers is a real round-trip reduction that no
+  amount of model tuning substitutes for.
+- **Inference discounts** (Scale) — Nova-3 $0.0048 → $0.0042/min, Sonic-3 $50 →
+  $37.50/1M chars. Roughly a 20% cut on the two largest line items.
+- **Concurrency** — 5 → 20 → up to 600 concurrent sessions. A capacity limit, not
+  a latency one, but it is what makes the Q9 scaling story executable rather than
+  theoretical.
+- **Custom voices** (Ship) and **metrics export APIs** (Scale) — the latter is what
+  turns the JSONL logs here into a real dashboard.
+
+So the honest summary: the *architecture* is production-shaped, and the remaining
+latency headroom is roughly one part cold-start (a plan setting), one part region
+placement (a plan setting), and one part the endpointing re-measurement still
+outstanding below. None of it requires rewriting the pipeline.
 
 ---
 

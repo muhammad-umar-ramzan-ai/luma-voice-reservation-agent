@@ -24,6 +24,12 @@ Because everything routes through LiveKit Inference, `LIVEKIT_API_KEY` is the on
 credential the system needs. Swapping a stage is one line in `luma/config.py`, and
 Inference can fail over between providers server-side.
 
+**This runs on the free Build plan**, deliberately: one credential, no per-provider
+billing relationship, and a reviewer with nothing but a free LiveKit account can
+reproduce the whole thing. The trade is a ceiling — ~50 minutes of inference credit,
+5 concurrent sessions, and **no cold-start prevention**, which is why a first call
+after idle waits on a cold worker. See Q9 and Q12 for what upgrading changes.
+
 **This project started on speech-to-speech (`gpt-realtime`) and moved off it.**
 That is worth stating plainly since it's the central trade. Speech-to-speech is
 ~200-300 ms faster and handles disfluent corrections with prosody intact. It was
@@ -222,9 +228,29 @@ regional worker pools shorten the media path. TTS dominates the bill at this
 volume (Q12), so that is where cost engineering goes — a cheaper voice model and
 shorter agent turns, not smaller LLMs.
 
-LiveKit Cloud's own ceilings matter too: concurrent agent sessions cap at 5 on
-Build, 20 on Ship, and up to 600 on Scale, so 1,000 concurrent calls is an
+**The plan tier is part of the answer, not a footnote.** This build runs on the free
+Build plan, and several things that read as engineering limits are actually plan
+settings:
+
+| Need | Build (free) | Ship $50 | Scale $500 |
+|---|---|---|---|
+| Concurrent agent sessions | **5** | 20 | up to 600 |
+| Cold-start prevention | **No** | Yes | Yes |
+| Region pinning | No | No | **Yes** |
+| Inference discounts | No | No | ~20% |
+| Metrics export API | No | No | Yes |
+
+So the honest progression is: **10 calls** needs Ship, mostly for cold-start
+prevention — a caller should never wait on a worker waking up. **100** needs Scale
+for the concurrency headroom and, more importantly, **region pinning**: this
+project's worker registers in *India West*, and placing agents near callers is a
+round-trip reduction nothing in the pipeline can substitute for. **1,000** is an
 Enterprise conversation rather than a config change.
+
+Worth separating clearly: upgrading does **not** make the models faster — per-minute
+model rates are identical on Build and Ship. What it buys is warm workers, closer
+placement, headroom, and a metrics export API that turns the JSONL logs here into a
+real dashboard.
 
 ---
 
@@ -312,5 +338,17 @@ conversational one.
 For comparison, `gpt-realtime` is $0.0676/min for the model alone, putting the same
 call near **$0.39**. So the cascade is roughly 40% cheaper here as well as more
 debuggable — the latency premium is the only thing it costs.
+
+**What is actually being spent today: nothing.** The free Build plan bundles $2.50
+of inference credit — about 50 minutes of conversation at the rates above — plus
+1,000 agent-session minutes and one phone number. That covers development, repeated
+runs of the scenario suite, and a demo recording. The figures in the table are what
+it *would* cost past that allowance, which is the number that matters for a
+restaurant actually running this.
+
+On Scale, the two largest line items are discounted about 20% (Nova-3 $0.0048 →
+$0.0042/min, Sonic-3 $50 → $37.50/1M chars), taking a browser call to roughly
+**$0.20**. Worth noting the shape of that: the discount is smaller than what a
+cheaper TTS voice would save, so model choice beats plan tier as a cost lever.
 
 Prices move; re-check against current rate cards before quoting these.
