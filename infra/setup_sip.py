@@ -35,7 +35,9 @@ from livekit import api
 
 load_dotenv()
 
-PHONE_NUMBER = os.getenv("LUMA_PHONE_NUMBER", "+13527415872")
+# Deliberately no default: a real callable number committed to a public
+# repository gets scraped and dialled. Set LUMA_PHONE_NUMBER in .env.
+PHONE_NUMBER = os.getenv("LUMA_PHONE_NUMBER", "")
 TWILIO_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 TRUNK_NAME = "Luma Bistro inbound"
@@ -48,7 +50,7 @@ TWILIO_TRUNKING = "https://trunking.twilio.com/v1"
 def livekit_sip_host() -> str:
     """Derive the project's SIP hostname from LIVEKIT_URL.
 
-    wss://pai-l8oy9q1g.livekit.cloud -> pai-l8oy9q1g.sip.livekit.cloud
+    wss://my-project.livekit.cloud -> my-project.sip.livekit.cloud
     """
     url = os.getenv("LIVEKIT_URL", "")
     host = urlparse(url).hostname or ""
@@ -57,6 +59,14 @@ def livekit_sip_host() -> str:
             f"LIVEKIT_URL={url!r} is not a LiveKit Cloud URL; set LUMA_SIP_HOST manually."
         )
     return os.getenv("LUMA_SIP_HOST") or host.replace(".livekit.cloud", ".sip.livekit.cloud")
+
+
+def require_phone_number() -> str:
+    if not PHONE_NUMBER:
+        raise SystemExit(
+            "Set LUMA_PHONE_NUMBER in .env to the E.164 number to route, e.g. +15551234567"
+        )
+    return PHONE_NUMBER
 
 
 def twilio_auth() -> dict[str, str]:
@@ -221,6 +231,7 @@ async def main() -> int:
     parser.add_argument("--apply", action="store_true", help="Create resources (default: dry run)")
     args = parser.parse_args()
 
+    require_phone_number()
     sip_host = livekit_sip_host()
     mode = "APPLY" if args.apply else "DRY RUN (pass --apply to make changes)"
     print(f"{mode}\n  number         : {PHONE_NUMBER}\n  livekit sip    : {sip_host}\n")
