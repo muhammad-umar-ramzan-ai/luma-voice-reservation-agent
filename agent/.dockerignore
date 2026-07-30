@@ -1,0 +1,32 @@
+# Secrets — injected at runtime by LiveKit Cloud, never baked into the image
+.env
+.env.*
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Caches
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime output — session logs contain caller PII and must not enter an image
+logs/
+*.jsonl
+*.log
+
+# VCS / editor / OS
+.git
+.gitignore
+.idea/
+.vscode/
+.DS_Store
+
+# Coding agent files
+CLAUDE.md
+.claude/

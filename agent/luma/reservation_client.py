@@ -1,63 +1,46 @@
-"""Async client for the Luma Bistro reservation API (app.py).
+"""Async HTTP client for the Luma Bistro reservation API (app.py).
 
-Everything the voice agent needs in order to talk to the reservation API
-*correctly* lives here: argument normalization, retry policy, idempotency, and
-error translation. The agent layer above deals only in typed exceptions.
+The only module that speaks HTTP. It owns retry policy, idempotency, and error
+translation; everything above it deals in typed exceptions and domain objects.
 
-Three behaviours of app.py drive this design, and each one silently breaks a
-naive client:
+Retry policy is deliberately narrow:
 
-1. ``phone()`` (app.py:20) keeps digits **and** ``+``, then compares the result
-   byte-for-byte. The seeded reservation stores ``+13105550147``, so a caller
-   saying "310-555-0147" normalizes to ``3105550147`` and matches nothing.
-   Every number crossing the boundary is forced to E.164 here so that create
-   and search agree on one representation.
+* **Retried** — 502/503/504, connection errors, and timeouts. These are transient
+  and the request can safely be repeated. Writes carry a content-derived
+  idempotency key, so repeating a POST cannot double-book.
+* **Never retried** — every 4xx. A 409 or 422 is the server stating a fact about
+  the world; repeating it produces the same answer and burns the caller's time.
 
-2. ``POST /reservations`` caches by ``Idempotency-Key`` *without* comparing the
-   request body (app.py:47). A random key per attempt duplicates on retry; a
-   constant key returns somebody else's reservation. The key is therefore a hash
-   of the booking's own identity.
+The default budget is 1, not the conventional 3: a voice caller is waiting in
+real time, and the assessment's T6 scenario requires retrying at most once.
 
-3. ``slot()`` (app.py:21) accepts only the seeded dates and times, though the
-   restaurant advertises 17:00-22:00. Arguments are validated against the real
-   calendar before spending a network round trip.
+One behaviour of ``app.py`` drives the idempotency design: ``POST /reservations``
+caches by ``Idempotency-Key`` *without* comparing the request body (app.py:47).
+A random key per attempt duplicates on retry; a constant key returns somebody
+else's reservation. The key is therefore a hash of the booking's own identity.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
-import os
-import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date as date_cls
-from datetime import datetime
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
 
+from . import config
+from .domain import (
+    booking_fingerprint,
+    format_date_spoken,
+    format_time_spoken,
+    normalize_phone,
+)
+
 logger = logging.getLogger("luma.api")
-
-HERE = Path(__file__).resolve().parent
-SEED_DATA_PATH = HERE / "seed_data.json"
-
-API_BASE_URL = os.getenv("LUMA_API_BASE_URL", "http://localhost:8000").rstrip("/")
-API_TIMEOUT_S = float(os.getenv("LUMA_API_TIMEOUT_S", "8.0"))
-
-# Transient-failure retries. Deliberately 1, not the conventional 3: a caller is
-# waiting in real time, and scenario T6 requires retrying at most once.
-API_MAX_RETRIES = int(os.getenv("LUMA_API_MAX_RETRIES", "1"))
-
-# Ceiling on how long a server-supplied retry_after_ms is honoured, so a
-# misbehaving upstream cannot stall the conversation past the caller's patience.
-API_MAX_RETRY_DELAY_S = float(os.getenv("LUMA_API_MAX_RETRY_DELAY_S", "1.5"))
 
 RETRYABLE_STATUS = frozenset({502, 503, 504})
 
@@ -65,15 +48,6 @@ RETRYABLE_STATUS = frozenset({502, 503, 504})
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
-
-
-class InvalidArgument(ValueError):
-    """A tool argument is unusable and cannot be repaired locally.
-
-    Messages are written to be handed straight back to the model: they state what
-    was wrong *and* what the valid options are, so it can self-correct without
-    spending an API round trip.
-    """
 
 
 class ReservationAPIError(Exception):
@@ -88,14 +62,6 @@ class ReservationAPIError(Exception):
 
 class TransientAPIError(ReservationAPIError):
     """Upstream was temporarily unavailable and the retry budget is spent."""
-
-
-class SlotUnavailable(ReservationAPIError):
-    """The slot cannot seat the party. Carries the API's own alternatives."""
-
-    def __init__(self, message: str, alternatives: Sequence[Alternative] = ()):
-        super().__init__(message, code="SLOT_UNAVAILABLE", status=409)
-        self.alternatives = list(alternatives)
 
 
 class ReservationNotFound(ReservationAPIError):
@@ -113,227 +79,6 @@ class InvalidRequest(ReservationAPIError):
 
     def __init__(self, message: str, code: str = "INVALID_REQUEST"):
         super().__init__(message, code=code, status=422)
-
-
-# ---------------------------------------------------------------------------
-# Service calendar — loaded from the fixed seed data
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ServiceCalendar:
-    """The dates and times the reservation API will actually accept."""
-
-    name: str
-    timezone: str
-    hours: str
-    max_party_size: int
-    slots: dict[str, tuple[str, ...]]
-
-    @property
-    def dates(self) -> tuple[str, ...]:
-        return tuple(sorted(self.slots))
-
-    def times_for(self, date: str) -> tuple[str, ...]:
-        return self.slots.get(date, ())
-
-    def describe(self) -> str:
-        """A compact, speakable summary for the agent's system prompt."""
-        lines = [
-            f"{self.name} — {self.hours} ({self.timezone}).",
-            f"Largest party bookable by phone: {self.max_party_size}.",
-            "Bookable slots (nothing outside this list exists in the system):",
-        ]
-        for day in self.dates:
-            times = ", ".join(format_time_spoken(t) for t in self.times_for(day))
-            lines.append(f"  {format_date_spoken(day)} ({day}): {times}")
-        return "\n".join(lines)
-
-
-@lru_cache(maxsize=1)
-def get_calendar() -> ServiceCalendar:
-    """Load the calendar from seed_data.json rather than hardcoding it.
-
-    One source of truth: if the fixed data changes, both the agent's prompt and
-    its argument validation follow automatically.
-    """
-    raw = json.loads(SEED_DATA_PATH.read_text(encoding="utf-8"))
-    restaurant = raw["restaurant"]
-    return ServiceCalendar(
-        name=restaurant["name"],
-        timezone=restaurant["timezone"],
-        hours=restaurant["hours"],
-        max_party_size=int(restaurant["max_standard_party_size"]),
-        slots={day: tuple(sorted(times)) for day, times in sorted(raw["availability"].items())},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Argument normalization
-# ---------------------------------------------------------------------------
-
-_DIGITS = re.compile(r"\d")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
-
-# Spoken numbers arrive as words often enough to be worth handling.
-_SPOKEN_DIGITS = {
-    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
-    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-}
-
-
-def normalize_phone(raw: str) -> str:
-    """Return `raw` as E.164 (``+1XXXXXXXXXX`` for North America)."""
-    if not raw or not raw.strip():
-        raise InvalidArgument("No phone number was provided. Ask the caller for it.")
-
-    text = raw.strip().lower()
-    for word, digit in _SPOKEN_DIGITS.items():
-        text = re.sub(rf"\b{word}\b", digit, text)
-
-    explicit_intl = text.startswith("+")
-    digits = "".join(_DIGITS.findall(text))
-    if not digits:
-        raise InvalidArgument(
-            f"'{raw}' contains no digits. Ask the caller to repeat their phone number."
-        )
-
-    if explicit_intl:
-        candidate = digits
-    elif len(digits) == 10:
-        candidate = f"1{digits}"
-    elif len(digits) == 11 and digits.startswith("1"):
-        candidate = digits
-    else:
-        raise InvalidArgument(
-            f"'{raw}' is not a valid 10-digit US phone number (got {len(digits)} digits). "
-            "Ask the caller to repeat it."
-        )
-
-    if not 11 <= len(candidate) <= 15:
-        raise InvalidArgument(f"'{raw}' is not a valid phone number. Ask the caller to repeat it.")
-    return f"+{candidate}"
-
-
-def normalize_date(raw: str) -> str:
-    """Validate an ISO ``YYYY-MM-DD`` date against the bookable calendar."""
-    calendar = get_calendar()
-    if not raw or not _DATE_RE.match(raw.strip()):
-        raise InvalidArgument(
-            f"'{raw}' is not a valid date. Use YYYY-MM-DD, for example {calendar.dates[0]}."
-        )
-    value = raw.strip()
-    try:
-        date_cls.fromisoformat(value)
-    except ValueError as exc:
-        raise InvalidArgument(f"'{raw}' is not a real calendar date.") from exc
-
-    if value not in calendar.slots:
-        available = ", ".join(f"{format_date_spoken(d)} ({d})" for d in calendar.dates)
-        raise InvalidArgument(
-            f"{format_date_spoken(value)} is not open for booking. Luma Bistro currently has "
-            f"availability on: {available}. Offer the caller one of these dates."
-        )
-    return value
-
-
-def normalize_time(raw: str, *, date: str | None = None) -> str:
-    """Validate a 24-hour ``HH:MM`` time, optionally against a specific date."""
-    if not raw:
-        raise InvalidArgument("No time was provided. Ask the caller what time they want.")
-
-    text = raw.strip().upper()
-    # Accept "6:30 PM" as well as "18:30".
-    meridiem = re.match(r"^(\d{1,2})(?::([0-5]\d))?\s*(AM|PM)$", text)
-    if meridiem:
-        hour = int(meridiem.group(1)) % 12
-        if meridiem.group(3) == "PM":
-            hour += 12
-        text = f"{hour:02d}:{meridiem.group(2) or '00'}"
-
-    match = _TIME_RE.match(text)
-    if not match:
-        raise InvalidArgument(f"'{raw}' is not a valid time. Use 24-hour HH:MM, for example 18:30.")
-    value = f"{int(match.group(1)):02d}:{match.group(2)}"
-
-    if date is not None:
-        times = get_calendar().times_for(date)
-        if times and value not in times:
-            spoken = ", ".join(format_time_spoken(t) for t in times)
-            raise InvalidArgument(
-                f"{format_time_spoken(value)} is not a seating time on "
-                f"{format_date_spoken(date)}. Seating times are: {spoken}. "
-                "Offer the caller one of these instead."
-            )
-    return value
-
-
-def normalize_party_size(raw: int | str) -> int:
-    """Validate party size against the phone-bookable maximum."""
-    try:
-        size = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise InvalidArgument(
-            f"'{raw}' is not a number. Ask how many people are in the party."
-        ) from exc
-
-    if size < 1:
-        raise InvalidArgument("Party size must be at least 1.")
-
-    maximum = get_calendar().max_party_size
-    if size > maximum:
-        # app.py caps party_size at 8 via Pydantic, so this must never reach it.
-        raise InvalidArgument(
-            f"A party of {size} is larger than the {maximum} that can be booked by phone. "
-            "Large parties need the events team — transfer to a human."
-        )
-    return size
-
-
-def format_date_spoken(iso_date: str) -> str:
-    """``2026-08-14`` -> ``Friday, August 14``."""
-    try:
-        parsed = datetime.strptime(iso_date, "%Y-%m-%d")
-    except ValueError:
-        return iso_date
-    return f"{parsed:%A}, {parsed:%B} {parsed.day}"
-
-
-def format_time_spoken(hhmm: str) -> str:
-    """``18:30`` -> ``6:30 PM``."""
-    match = _TIME_RE.match(hhmm or "")
-    if not match:
-        return hhmm
-    hour, minute = int(match.group(1)), match.group(2)
-    suffix = "AM" if hour < 12 else "PM"
-    return f"{hour % 12 or 12}:{minute} {suffix}"
-
-
-def format_phone_spoken(e164: str) -> str:
-    """``+13105550147`` -> ``310-555-0147`` for reading back to the caller."""
-    digits = "".join(_DIGITS.findall(e164))
-    if len(digits) == 11 and digits.startswith("1"):
-        digits = digits[1:]
-    return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}" if len(digits) == 10 else e164
-
-
-def booking_fingerprint(*, name: str, phone: str, date: str, time: str, party_size: int) -> str:
-    """A stable idempotency key derived from the booking's own identity.
-
-    Hashing the content gives both properties at once: retries of the same booking
-    collapse server-side, and two genuinely different bookings never collide.
-    Name is case- and whitespace-normalized so "Jordan Lee" and "jordan  lee" are
-    treated as one booking.
-    """
-    canonical = "|".join([
-        " ".join(name.split()).casefold(),
-        normalize_phone(phone),
-        date,
-        time,
-        str(int(party_size)),
-    ])
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +125,14 @@ class Reservation(BaseModel):
             f"{format_date_spoken(self.date)} at {format_time_spoken(self.time)}, "
             f"confirmation code {self.confirmation_code}"
         )
+
+
+class SlotUnavailable(ReservationAPIError):
+    """The slot cannot seat the party. Carries the API's own alternatives."""
+
+    def __init__(self, message: str, alternatives: Sequence[Alternative] = ()):
+        super().__init__(message, code="SLOT_UNAVAILABLE", status=409)
+        self.alternatives = list(alternatives)
 
 
 # ---------------------------------------------------------------------------
@@ -438,10 +191,10 @@ class ReservationClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._on_call = on_call
-        self._max_retries = API_MAX_RETRIES if max_retries is None else max_retries
+        self._max_retries = config.API_MAX_RETRIES if max_retries is None else max_retries
         self._client = httpx.AsyncClient(
-            base_url=(base_url or API_BASE_URL).rstrip("/"),
-            timeout=API_TIMEOUT_S,
+            base_url=(base_url or config.API_BASE_URL).rstrip("/"),
+            timeout=config.API_TIMEOUT_S,
             transport=transport,
             headers={"User-Agent": "luma-voice-agent/1.0"},
         )
@@ -466,13 +219,7 @@ class ReservationClient:
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> Any:
-        """Issue a request, retrying only transient failures.
-
-        Retried: 502/503/504, connection errors, timeouts — safe to repeat, and
-        writes carry a stable idempotency key so a repeat cannot double-book.
-        Never retried: every 4xx. A 409 or 422 is the server stating a fact; a
-        repeat returns the same answer and wastes the caller's time.
-        """
+        """Issue a request, retrying only transient failures."""
         budget = max(0, self._max_retries)
         started = time.perf_counter()
         attempts = 0
@@ -488,7 +235,7 @@ class ReservationClient:
             if not transient:
                 break
             if attempts <= budget:
-                delay = min(last.retry_after_s, API_MAX_RETRY_DELAY_S)
+                delay = min(last.retry_after_s, config.API_MAX_RETRY_DELAY_S)
                 logger.warning(
                     "transient failure on %s %s (attempt %d of %d), retrying in %.0fms",
                     method, path, attempts, budget + 1, delay * 1000,

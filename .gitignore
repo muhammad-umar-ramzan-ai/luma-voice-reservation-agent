@@ -21,3 +21,6 @@ logs/
 .web.err
 .agent.log
 .agent.err
+
+# Staged fixture copy for the container build (source of truth is the client's)
+agent/seed_data.json

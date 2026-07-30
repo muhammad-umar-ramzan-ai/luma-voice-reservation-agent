@@ -37,19 +37,30 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agent import LLM_MODEL, LumaAgent, SessionState
 from dotenv import load_dotenv
 from livekit.agents import AgentSession, FunctionCallEvent, inference
-from reservation_client import ApiCall, Reservation, ReservationClient
+
+# Run as a script from anywhere: make the agent package importable. pytest gets
+# this from pyproject's `pythonpath`, but a bare `python eval/run_eval.py` does not.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
+
+from luma.config import LLM_MODEL, REPO_ROOT
+from luma.reservation_client import (
+    ApiCall,
+    Reservation,
+    ReservationClient,
+)
+from luma.state import SessionState
+from luma.tools import LumaAgent
 
 load_dotenv()
 
-HERE = Path(__file__).resolve().parent
-TEST_CASES_PATH = HERE / "standard_test_cases.json"
+# The scenarios are the client's fixture and are read from their folder, never copied.
+TEST_CASES_PATH = REPO_ROOT / "parse_voice_assessment_starter" / "standard_test_cases.json"
 SEEDED_ID = "res_existing_4821"
 SEEDED_CODE = "LUMA-4821"
 
@@ -297,7 +308,7 @@ async def run_scenario(
                 if verbose:
                     print(f"    user: {turn}")
                     print(f"    agent: {reply[:160]}")
-        except Exception as exc:  # noqa: BLE001 - a crash is a scenario failure, not a stop
+        except Exception as exc:
             outcome.error = f"{type(exc).__name__}: {exc}"
         finally:
             await session.aclose()
@@ -336,7 +347,7 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     if not values:
         return None
     ordered = sorted(values)
-    idx = min(int(round((pct / 100) * (len(ordered) - 1))), len(ordered) - 1)
+    idx = min(round((pct / 100) * (len(ordered) - 1)), len(ordered) - 1)
     return round(ordered[idx], 1)
 
 
@@ -349,7 +360,7 @@ def build_report(rows: list[dict[str, Any]], model: str) -> str:
     lines = [
         "# Evaluation Results",
         "",
-        f"Generated {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC} · model `{model}` · "
+        f"Generated {datetime.now(UTC):%Y-%m-%d %H:%M UTC} · model `{model}` · "
         f"mock API reset before each scenario.",
         "",
         "| Test | Pass/Fail | Final outcome | Tool calls | Duplicate/wrong write? | "
@@ -359,7 +370,7 @@ def build_report(rows: list[dict[str, Any]], model: str) -> str:
 
     for row in rows:
         out: Outcome = row["outcome"]
-        tools = ", ".join(f"{n}×{out.tool_calls.count(n)}" if out.tool_calls.count(n) > 1 else n
+        tools = ", ".join(f"{n} x{out.tool_calls.count(n)}" if out.tool_calls.count(n) > 1 else n
                           for n in dict.fromkeys(out.tool_calls)) or "none"
         lines.append(
             f"| {row['id']} | {'PASS' if row['passed'] else 'FAIL'} | {row['name']} | "

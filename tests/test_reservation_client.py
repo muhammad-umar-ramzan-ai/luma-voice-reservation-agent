@@ -5,27 +5,30 @@ repeatable. They pin the guarantees the voice agent depends on but cannot
 demonstrate reliably through conversation: idempotency, retry budget, phone
 normalization, and error mapping.
 
-    uvicorn app:app --port 8000      # in one terminal
-    pytest test_reservation_client.py -v
+    cd parse_voice_assessment_starter && uvicorn app:app --port 8000
+    pytest tests/ --asyncio-mode=auto -v
 """
 
 from __future__ import annotations
 
 import httpx
 import pytest
-from reservation_client import (
-    API_BASE_URL,
-    AlreadyCancelled,
+
+from luma.config import API_BASE_URL
+from luma.domain import (
     InvalidArgument,
-    InvalidRequest,
-    ReservationClient,
-    ReservationNotFound,
     booking_fingerprint,
     format_time_spoken,
     get_calendar,
     normalize_party_size,
     normalize_phone,
     normalize_time,
+)
+from luma.reservation_client import (
+    AlreadyCancelled,
+    InvalidRequest,
+    ReservationClient,
+    ReservationNotFound,
 )
 
 SEEDED_CODE = "LUMA-4821"
@@ -211,7 +214,7 @@ async def test_injected_503_is_retried_exactly_once_and_succeeds(client):
 
 async def test_retry_budget_is_not_exceeded():
     """With retries disabled the 503 surfaces instead of being masked."""
-    from reservation_client import TransientAPIError
+    from luma.reservation_client import TransientAPIError
 
     async with ReservationClient(max_retries=0) as c:
         await c.reset()
@@ -249,7 +252,7 @@ async def test_unavailable_slot_returns_api_alternatives(client):
 
 
 async def test_creating_into_a_full_slot_raises_with_alternatives(client):
-    from reservation_client import SlotUnavailable
+    from luma.reservation_client import SlotUnavailable
 
     with pytest.raises(SlotUnavailable) as exc:
         await client.create_reservation(
